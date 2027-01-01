@@ -1,55 +1,78 @@
 /**
  * ──────────────────────────────────────────────────────────────
- *  HR PRODUCTIONS — Fast-View Portfolio Engine
- *  Instant category switching, debounced search, Grid/List toggle,
- *  resilient 1-click player modal, offline/reconnect recovery,
- *  adaptive thumbnails, and accessible focus handling.
+ *  HR PRODUCTIONS — Calm Mobile-First Portfolio Engine
+ *  Simple category panels · Best-first feed · Clean player
+ *  Network-hardened for 4G/5G/Wi-Fi on iPhones & Android phones.
  * ──────────────────────────────────────────────────────────────
  */
 
 (() => {
   const cfg = window.SITE_CONFIG;
   const videos = window.VIDEOS;
-  const categories = window.CATEGORIES;
+  const panels = window.PANELS;
+  const catLabels = window.CATEGORY_LABELS;
 
-  const PLAYER_SLOW_TIMEOUT_MS = 4500;
-  const SEARCH_DEBOUNCE_MS = 140;
+  const videoMap = new Map(videos.map((v) => [v.id, v]));
+  const panelMap = new Map(panels.map((p) => [p.id, p]));
+
+  const HOME_PREVIEW_COUNT = 6;
+  const PLAYER_SLOW_MS = 4500;
 
   const state = {
-    category: "all",
-    format: "all",
-    sort: "curated",
-    search: "",
-    view: "grid",
+    view: "home", // "home" | panel id ("real-estate", "youtube", "all", etc.)
     activeVideoId: null,
-    activeScope: "Real Estate Film",
+    playerToken: 0,
+    slowTimer: null,
+    reconnectTimer: null,
+    lastFocused: null,
   };
 
-  const catMap = Object.fromEntries(categories.map((c) => [c.id, c]));
-  const videoMap = new Map(videos.map((v) => [v.id, v]));
+  // ── Network-Aware Thumbnail Resolution ───────────────────────
+  function getNetProfile() {
+    const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    const saveData = Boolean(conn && conn.saveData);
+    const type = (conn && conn.effectiveType) || "";
+    const slow = saveData || type === "slow-2g" || type === "2g" || type === "3g";
+    const mobile = window.matchMedia("(max-width: 679px)").matches;
+    return { slow, mobile };
+  }
 
-  let toastTimer = null;
-  let searchTimer = null;
-  let playerLoadTimer = null;
-  let playerLoadToken = 0;
-  let offlineBannerTimer = null;
-  let wasOffline = false;
-  let lastFocusedEl = null;
-  let retryCounter = 0;
+  function getThumbCandidates(video, forPoster = false) {
+    if (!video) return [];
+    const { slow, mobile } = getNetProfile();
 
-  const offlineBanner = document.getElementById("offlineBanner");
-  const offlineBannerText = document.getElementById("offlineBannerText");
-  const modal = document.getElementById("videoModal");
-  const iframe = document.getElementById("modalIframe");
-  const playerFrame = document.getElementById("playerFrame");
-  const playerLoader = document.getElementById("playerLoader");
-  const playerLoaderText = document.getElementById("playerLoaderText");
-  const playerPoster = document.getElementById("playerPoster");
-  const playerSlowFallback = document.getElementById("playerSlowFallback");
-  const playerSlowOpen = document.getElementById("playerSlowOpen");
+    if (video.source === "youtube" && video.ytId) {
+      if (forPoster) {
+        return slow
+          ? [window.getYouTubeMqThumbUrl(video.ytId), window.getYouTubeAltThumbUrl(video.ytId)]
+          : [window.getYouTubeThumbUrl(video.ytId), window.getYouTubeAltThumbUrl(video.ytId), window.getYouTubeMqThumbUrl(video.ytId)];
+      }
+      if (slow) return [window.getYouTubeMqThumbUrl(video.ytId), window.getYouTubeAltThumbUrl(video.ytId)];
+      if (mobile) return [window.getYouTubeAltThumbUrl(video.ytId), window.getYouTubeMqThumbUrl(video.ytId)];
+      return [window.getYouTubeThumbUrl(video.ytId), window.getYouTubeAltThumbUrl(video.ytId), window.getYouTubeMqThumbUrl(video.ytId)];
+    }
+
+    if (video.customPoster) return [video.customPoster];
+
+    const size = forPoster ? (slow ? 480 : 720) : slow ? 360 : mobile ? 480 : 720;
+    return [window.getDriveThumbUrl(video.id, size), window.getDriveAltThumbUrl(video.id, size)];
+  }
+
+  function countForPanel(panelId) {
+    if (panelId === "all") return videos.length;
+    if (panelId === "youtube") return videos.filter((v) => v.source === "youtube").length;
+    return videos.filter((v) => v.category === panelId).length;
+  }
+
+  function videosForPanel(panelId) {
+    if (panelId === "home") return videos.slice(0, HOME_PREVIEW_COUNT);
+    if (panelId === "all") return videos;
+    if (panelId === "youtube") return videos.filter((v) => v.source === "youtube");
+    return videos.filter((v) => v.category === panelId);
+  }
 
   function escapeHtml(str) {
-    return String(str ?? "")
+    return String(str)
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
@@ -57,828 +80,398 @@
       .replace(/'/g, "&#39;");
   }
 
+  function waLink(message) {
+    return `https://wa.me/${cfg.whatsappNumber}?text=${encodeURIComponent(message)}`;
+  }
+
   function safeReplaceHash(hash) {
     try {
       history.replaceState(null, "", hash);
     } catch {
-      // Ignore SecurityError on file:// or restricted iframe origins
+      // Ignore in restricted file:// or sandboxed frames
     }
   }
 
-  // ── Network-Aware Adaptive Thumbnails ────────────────────────
-  function getNetworkProfile() {
-    const conn =
-      navigator.connection || navigator.mozConnection || navigator.webkitConnection;
-    const saveData = Boolean(conn?.saveData);
-    const effType = conn?.effectiveType || "";
-    const isSlow =
-      saveData || effType === "slow-2g" || effType === "2g" || effType === "3g";
-    const isCompactScreen =
-      Boolean(window.matchMedia?.("(max-width: 720px)")?.matches) ||
-      window.innerWidth <= 720;
-    return { saveData, effType, isSlow, isCompactScreen };
+  // ── Safe Image Fallback & YouTube 120×90 Stub Detection ──────
+  function isYouTubeStub(img) {
+    const src = img.currentSrc || img.src || "";
+    return src.includes("i.ytimg.com") && src.includes("maxresdefault") && img.naturalWidth <= 120 && img.naturalHeight <= 90;
   }
 
-  function getAdaptiveDriveSize(context = "card") {
-    const { saveData, isSlow, isCompactScreen } = getNetworkProfile();
-    if (context === "poster") {
-      if (saveData || isSlow) return 480;
-      return isCompactScreen ? 640 : 960;
-    }
-    if (context === "related") return isSlow ? 320 : 400;
-    if (saveData || isSlow) return 360;
-    if (isCompactScreen) return 480;
-    return 720;
-  }
-
-  function getThumbCandidates(video, context = "card") {
-    if (!video) return [];
-    const list = [];
-    if (video.source === "youtube" && video.ytId) {
-      const { saveData, isSlow, isCompactScreen } = getNetworkProfile();
-      const maxRes = window.getYouTubeThumbUrl(video.ytId);
-      const hq = window.getYouTubeAltThumbUrl(video.ytId);
-      const mq = window.getYouTubeMqThumbUrl
-        ? window.getYouTubeMqThumbUrl(video.ytId)
-        : hq;
-      if (context === "related" || saveData || isSlow) {
-        list.push(mq, hq);
-      } else if (isCompactScreen && context === "card") {
-        list.push(hq, mq);
-      } else {
-        list.push(maxRes, hq, mq);
-      }
-    } else {
-      const size = getAdaptiveDriveSize(context);
-      if (video.customPoster) list.push(video.customPoster);
-      list.push(window.getDriveThumbUrl(video.id, size));
-      list.push(window.getDriveAltThumbUrl(video.id, size));
-    }
-    return [...new Set(list.filter(Boolean))];
-  }
-
-  function primaryThumb(video, context = "card") {
-    return getThumbCandidates(video, context)[0] || "";
-  }
-
-  function isYouTubeStub(img, video) {
-    if (!video || video.source !== "youtube") return false;
-    if (!img.complete) return false;
-    // YouTube returns HTTP 200 with a 120×90 grey placeholder when maxresdefault is missing
-    const isMaxRes = /\/maxresdefault\.jpg(\?|$)/.test(img.currentSrc || img.src || "");
-    if (isMaxRes && img.naturalWidth <= 120 && img.naturalHeight <= 90) {
-      return true;
-    }
-    return img.naturalWidth === 0;
-  }
-
-  function showThumbFallbackSlate(img, video) {
-    const parent = img.parentElement;
-    if (!parent) return;
-    img.style.display = "none";
-    img.dataset.thumbFailed = "1";
-    if (!parent.querySelector(".thumb-fallback")) {
-      const div = document.createElement("div");
-      div.className = "thumb-fallback";
-      const titleEl = document.createElement("span");
-      titleEl.textContent = video.title;
-      const catEl = document.createElement("small");
-      catEl.textContent = catMap[video.category]?.shortLabel || "Film";
-      div.append(titleEl, catEl);
-      parent.prepend(div);
-    }
-  }
-
-  function advanceThumbFallback(img, reason = "error") {
-    const videoId = img?.dataset?.thumbId;
-    if (!videoId) return;
+  function advanceThumb(img) {
+    const videoId = img.dataset.thumbId;
     const video = videoMap.get(videoId);
-    if (!video) return;
+    const list = getThumbCandidates(video, img.id === "playerPoster");
+    const nextIdx = Number(img.dataset.thumbStep || 0) + 1;
 
-    // For modal background poster, silently hide on error instead of inserting a slate card
-    const context = img.dataset.thumbContext || "card";
-    const candidates = getThumbCandidates(video, context);
-    const currentStep = Number(img.dataset.fallbackStep || 0);
-    const nextStep = currentStep + 1;
-
-    if (nextStep < candidates.length) {
-      img.dataset.fallbackStep = String(nextStep);
-      const nextUrl = candidates[nextStep];
-      if (nextUrl && img.src !== nextUrl) {
-        img.src = nextUrl;
-        return;
-      }
-    }
-
-    if (context === "poster") {
-      img.hidden = true;
+    if (nextIdx < list.length) {
+      img.dataset.thumbStep = String(nextIdx);
+      img.src = list[nextIdx];
       return;
     }
 
-    if (reason === "error" || img.naturalWidth === 0 || isYouTubeStub(img, video)) {
-      showThumbFallbackSlate(img, video);
+    // Final graceful slate fallback (no broken image icon)
+    if (img.id === "playerPoster") {
+      img.hidden = true;
+      return;
     }
-  }
-
-  function withRetryParam(url) {
-    if (!url || !/^https?:\/\//i.test(url)) return url;
-    const sep = url.includes("?") ? "&" : "?";
-    return `${url}${sep}retry=${retryCounter}`;
-  }
-
-  function retryFailedThumbnails() {
-    retryCounter += 1;
-    const imgs = document.querySelectorAll("img[data-thumb-id]");
-    imgs.forEach((img) => {
-      const failed =
-        img.dataset.thumbFailed === "1" ||
-        (img.complete && img.naturalWidth === 0);
-      if (!failed) return;
-      const video = videoMap.get(img.dataset.thumbId);
-      if (!video) return;
-      const context = img.dataset.thumbContext || "card";
-      const candidates = getThumbCandidates(video, context);
-      if (!candidates.length) return;
-
-      const parent = img.parentElement;
-      parent?.querySelector(".thumb-fallback")?.remove();
-      delete img.dataset.thumbFailed;
-      img.dataset.fallbackStep = "0";
-      img.style.display = "";
-      img.hidden = false;
-      img.src = withRetryParam(candidates[0]);
-    });
+    img.dataset.thumbFailed = "1";
+    img.style.display = "none";
+    const parent = img.parentElement;
+    if (parent && !parent.querySelector(".thumb-fallback")) {
+      const div = document.createElement("div");
+      div.className = "thumb-fallback";
+      const span = document.createElement("span");
+      span.textContent = video ? video.title : "HR Productions";
+      const small = document.createElement("small");
+      small.textContent = video ? catLabels[video.category] || "Video" : "";
+      div.append(span, small);
+      parent.prepend(div);
+    }
   }
 
   function bindImageHandlers() {
     document.addEventListener(
       "error",
       (e) => {
-        const target = e.target;
-        if (!(target instanceof HTMLImageElement) || !target.dataset.thumbId) return;
-        advanceThumbFallback(target, "error");
+        const el = e.target;
+        if (el instanceof HTMLImageElement && el.dataset.thumbId) {
+          advanceThumb(el);
+        }
       },
       true
     );
-
     document.addEventListener(
       "load",
       (e) => {
-        const target = e.target;
-        if (!(target instanceof HTMLImageElement) || !target.dataset.thumbId) return;
-        const video = videoMap.get(target.dataset.thumbId);
-        if (isYouTubeStub(target, video)) {
-          advanceThumbFallback(target, "stub");
+        const el = e.target;
+        if (el instanceof HTMLImageElement && el.dataset.thumbId && isYouTubeStub(el)) {
+          advanceThumb(el);
         }
       },
       true
     );
   }
 
+  function retryFailedThumbnails() {
+    document.querySelectorAll('img[data-thumb-failed="1"]').forEach((img) => {
+      const video = videoMap.get(img.dataset.thumbId);
+      const list = getThumbCandidates(video);
+      if (!list.length) return;
+      img.dataset.thumbFailed = "";
+      img.dataset.thumbStep = "0";
+      img.style.display = "";
+      img.parentElement?.querySelector(".thumb-fallback")?.remove();
+      const sep = list[0].includes("?") ? "&" : "?";
+      img.src = `${list[0]}${sep}r=${Date.now()}`;
+    });
+  }
+
   // ── Online / Offline Banner ──────────────────────────────────
-  function updateOnlineStatus(isOnline) {
-    clearTimeout(offlineBannerTimer);
-    if (!offlineBanner) return;
+  function updateOfflineState() {
+    const banner = document.getElementById("offlineBanner");
+    const text = document.getElementById("offlineBannerText");
+    if (!banner || !text) return;
 
-    if (!isOnline) {
-      wasOffline = true;
-      const msg =
-        "You're offline — cached previews only. Thumbnails will retry when back online.";
-      if (offlineBannerText) offlineBannerText.textContent = msg;
-      else offlineBanner.textContent = msg;
-      offlineBanner.classList.remove("online");
-      offlineBanner.classList.add("show");
-      offlineBanner.hidden = false;
-      return;
-    }
-
-    if (wasOffline) {
-      wasOffline = false;
-      const msg = "Back online — refreshing thumbnails…";
-      if (offlineBannerText) offlineBannerText.textContent = msg;
-      else offlineBanner.textContent = msg;
-      offlineBanner.classList.add("online", "show");
-      offlineBanner.hidden = false;
+    clearTimeout(state.reconnectTimer);
+    if (!navigator.onLine) {
+      banner.classList.remove("online");
+      text.textContent = "You're offline — videos need internet.";
+      banner.hidden = false;
+    } else if (!banner.hidden) {
+      banner.classList.add("online");
+      text.textContent = "Back online.";
       retryFailedThumbnails();
-      offlineBannerTimer = setTimeout(() => {
-        offlineBanner.classList.remove("show", "online");
-        offlineBanner.hidden = true;
-      }, 2500);
+      state.reconnectTimer = setTimeout(() => {
+        banner.hidden = true;
+        banner.classList.remove("online");
+      }, 2200);
     }
   }
 
-  function bindConnectivityListeners() {
-    window.addEventListener("offline", () => updateOnlineStatus(false));
-    window.addEventListener("online", () => updateOnlineStatus(true));
-    if (typeof navigator.onLine === "boolean" && !navigator.onLine) {
-      updateOnlineStatus(false);
-    }
-  }
+  // ── Render Category Panels ───────────────────────────────────
+  function renderPanels() {
+    const grid = document.getElementById("panelsGrid");
+    if (!grid) return;
 
-  // ── Toast & Clipboard ────────────────────────────────────────
-  function showToast(msg) {
-    const el = document.getElementById("toast");
-    if (!el) return;
-    el.textContent = msg;
-    el.classList.add("show");
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.remove("show"), 2400);
-  }
-
-  async function copyText(text) {
-    if (navigator.clipboard && window.isSecureContext) {
-      try {
-        await navigator.clipboard.writeText(text);
-        return true;
-      } catch {
-        // Fall through to execCommand fallback
-      }
-    }
-    const ta = document.createElement("textarea");
-    ta.value = text;
-    ta.setAttribute("readonly", "");
-    ta.style.cssText = "position:fixed;top:-9999px;left:-9999px;opacity:0;";
-    document.body.appendChild(ta);
-    ta.select();
-    ta.setSelectionRange(0, text.length);
-    let ok = false;
-    try {
-      ok = document.execCommand("copy");
-    } catch {
-      ok = false;
-    }
-    ta.remove();
-    return ok;
-  }
-
-  // ── Brand & Live Stats ───────────────────────────────────────
-  function hydrateBrand() {
-    document.title = `${cfg.brandName} — ${cfg.tagline} | Video Portfolio`;
-    const set = (id, text) => {
-      const el = document.getElementById(id);
-      if (el) el.textContent = text;
-    };
-    const setHref = (id, url) => {
-      const el = document.getElementById(id);
-      if (el) el.href = url;
-    };
-
-    set("heroTagline", cfg.tagline);
-    set("heroVideoCount", String(videos.length));
-    set("footerBrand", cfg.brandName);
-    set("footerCopyBrand", cfg.brandName);
-
-    setHref("navInstaLink", cfg.instagramUrl);
-    setHref("navDriveLink", cfg.driveFolderUrl);
-    setHref("navWaBtn", `https://wa.me/${cfg.whatsappNumber}`);
-    setHref("contactWaBtn", `https://wa.me/${cfg.whatsappNumber}`);
-    setHref("contactPhoneLink", `tel:+${cfg.whatsappNumber}`);
-    setHref("contactEmailLink", `mailto:${cfg.email}`);
-    setHref("contactInstaLink", cfg.instagramUrl);
-
-    const ytCount = videos.filter((v) => v.source === "youtube").length;
-    const driveCount = videos.length - ytCount;
-    set("statVideos", String(videos.length));
-    set(
-      "statCategories",
-      String(categories.filter((c) => c.id !== "all").length).padStart(2, "0")
-    );
-    set("statBrands", `${window.CLIENTS.length}+`);
-    set("statFootage", `${ytCount} YT · ${driveCount} Drive`);
-  }
-
-  // ── 4 Top Picks (Instant-Play inside Compact Hero) ───────────
-  function renderHeroPicks() {
-    const container = document.getElementById("heroRailList");
-    if (!container) return;
-    const spotlight = videos
-      .filter((v) => typeof v.heroOrder === "number")
-      .sort((a, b) => a.heroOrder - b.heroOrder);
-
-    container.innerHTML = spotlight
-      .map((v) => {
-        const shortLabel = catMap[v.category]?.shortLabel || "Film";
+    grid.innerHTML = panels
+      .map((panel) => {
+        const coverVideo = videoMap.get(panel.coverVideoId);
+        const src = coverVideo ? getThumbCandidates(coverVideo)[0] : "";
+        const count = countForPanel(panel.id);
         return `
-      <button type="button" class="pick-card" data-video-id="${escapeHtml(v.id)}" aria-label="Play ${escapeHtml(v.title)}">
-        <img
-          src="${escapeHtml(primaryThumb(v, "hero"))}"
-          alt="${escapeHtml(v.title)}"
-          data-thumb-id="${escapeHtml(v.id)}"
-          data-thumb-context="hero"
-          data-fallback-step="0"
-          decoding="async"
-          referrerpolicy="no-referrer"
-        />
-        <span class="pick-play" aria-hidden="true">
-          <svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
-        </span>
-        <div class="pick-overlay">
-          <span class="pick-cat">${escapeHtml(shortLabel)}</span>
-          <span class="pick-title">${escapeHtml(v.client)}</span>
-        </div>
-      </button>`;
+        <button type="button" class="panel-card" data-open-panel="${panel.id}">
+          ${
+            src
+              ? `<img src="${escapeHtml(src)}" alt="" data-thumb-id="${escapeHtml(panel.coverVideoId)}" data-thumb-step="0" loading="eager" decoding="async" referrerpolicy="no-referrer" />`
+              : ""
+          }
+          <span class="panel-count">${count}</span>
+          <span class="panel-title">${escapeHtml(panel.label)}</span>
+          <span class="panel-sub">${escapeHtml(panel.subtitle)}</span>
+        </button>`;
       })
       .join("");
-
-    const playBtn = document.getElementById("watchSpotlightBtn");
-    if (playBtn && spotlight[0]) {
-      playBtn.addEventListener("click", () => openModal(spotlight[0].id));
-    }
   }
 
-  // ── Category & YouTube Filter Tabs ───────────────────────────
-  function renderTabs() {
-    const container = document.getElementById("categoryTabs");
-    if (!container) return;
-    const ytCount = videos.filter((v) => v.source === "youtube").length;
-    const tabItems = [
-      { id: "all", label: "All Work", count: videos.length },
-      { id: "youtube", label: "YouTube Long", count: ytCount, isYt: true },
-      ...categories
-        .filter((c) => c.id !== "all")
-        .map((c) => ({
-          id: c.id,
-          label: c.label,
-          count: videos.filter((v) => v.category === c.id).length,
-        })),
-    ];
-
-    container.innerHTML = tabItems
+  // ── Render Quick-Switch Pills inside a Panel ─────────────────
+  function renderQuickPills() {
+    const wrap = document.getElementById("quickPills");
+    if (!wrap) return;
+    wrap.innerHTML = panels
       .map(
-        (tab) => `
-        <button
-          type="button"
-          role="tab"
-          aria-selected="${state.category === tab.id}"
-          class="filter-tab ${tab.isYt ? "yt-tab" : ""} ${state.category === tab.id ? "active" : ""}"
-          data-category="${escapeHtml(tab.id)}"
-        >
-          ${tab.isYt ? `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>` : ""}
-          <span>${escapeHtml(tab.label)}</span>
-          <span class="tab-count">${tab.count}</span>
-        </button>`
+        (p) => `
+      <button type="button" role="tab" aria-selected="${state.view === p.id}" class="quick-pill ${state.view === p.id ? "active" : ""}" data-open-panel="${p.id}">
+        ${escapeHtml(p.label)} (${countForPanel(p.id)})
+      </button>`
       )
       .join("");
   }
 
-  // ── Filtered & Sorted Video Grid ─────────────────────────────
-  function getFilteredVideos() {
-    const q = state.search.trim().toLowerCase();
-    const list = videos.filter((v) => {
-      if (state.category === "youtube") {
-        if (v.source !== "youtube") return false;
-      } else if (state.category !== "all" && v.category !== state.category) {
-        return false;
-      }
+  // ── Render Video Cards (Clean, Minimal, Best First) ──────────
+  function renderFeed() {
+    const isHome = state.view === "home";
+    const panelsSection = document.getElementById("homePanels");
+    const homeFeedHead = document.getElementById("homeFeedHead");
+    const feedTopbar = document.getElementById("feedTopbar");
+    const quickPills = document.getElementById("quickPills");
+    const showMoreWrap = document.getElementById("showMoreWrap");
+    const listEl = document.getElementById("videoList");
+    const contextWaCta = document.getElementById("contextWaCta");
+    const contextWaTitle = document.getElementById("contextWaTitle");
 
-      if (state.format === "youtube") {
-        if (v.source !== "youtube") return false;
-      } else if (state.format !== "all" && v.format !== state.format) {
-        return false;
-      }
+    panelsSection.classList.toggle("hidden", !isHome);
+    homeFeedHead.classList.toggle("hidden", !isHome);
+    showMoreWrap.classList.toggle("hidden", !isHome);
+    feedTopbar.classList.toggle("hidden", isHome);
+    quickPills.classList.toggle("hidden", isHome);
 
-      if (q) {
-        const hay = [
-          v.title,
-          v.client,
-          v.location,
-          v.fileName,
-          v.source || "drive",
-          catMap[v.category]?.label || "",
-          ...(v.tags || []),
-        ]
-          .join(" ")
-          .toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
+    const items = videosForPanel(state.view);
+    if (!isHome) {
+      const panel = panelMap.get(state.view);
+      document.getElementById("feedHeading").textContent = panel ? panel.label : "All Work";
+      document.getElementById("feedCount").textContent = `${items.length}`;
+      renderQuickPills();
 
-    if (state.sort === "newest") {
-      list.sort((a, b) => new Date(b.date) - new Date(a.date));
-    } else if (state.sort === "title") {
-      list.sort((a, b) => a.title.localeCompare(b.title));
-    }
-    return list;
-  }
-
-  function renderVideos() {
-    const container = document.getElementById("videoContainer");
-    const emptyState = document.getElementById("emptyState");
-    const summaryEl = document.getElementById("archiveSummary");
-    if (!container) return;
-
-    const list = getFilteredVideos();
-    const label =
-      state.category === "youtube"
-        ? "YouTube Long-Form"
-        : catMap[state.category]?.label || "All Work";
-    if (summaryEl) {
-      summaryEl.textContent =
-        list.length === videos.length
-          ? `Showing all ${videos.length} videos — click any card to play instantly.`
-          : `${list.length} videos in ${label} — click any card to play.`;
+      const waPrompt = panel ? panel.waPrompt : panelMap.get("all").waPrompt;
+      contextWaCta.href = waLink(waPrompt);
+      contextWaTitle.textContent = panel && panel.id !== "all"
+        ? `Need a ${panel.label} video like these?`
+        : "Need a video like these?";
+    } else {
+      contextWaCta.href = waLink(panelMap.get("all").waPrompt);
+      contextWaTitle.textContent = "Planning a shoot in Navi Mumbai, Thane or Mumbai?";
     }
 
-    container.classList.toggle("list-view", state.view === "list");
-
-    if (!list.length) {
-      container.innerHTML = "";
-      emptyState?.classList.remove("hidden");
-      return;
-    }
-
-    emptyState?.classList.add("hidden");
-    container.innerHTML = list
-      .map((v) => {
-        const shortLabel = catMap[v.category]?.shortLabel || "Film";
+    listEl.innerHTML = items
+      .map((v, idx) => {
+        const src = getThumbCandidates(v)[0];
+        const metaParts = [v.client, v.location].filter(Boolean).join(" · ");
         return `
-      <article
-        class="video-card"
-        tabindex="0"
-        role="button"
-        aria-label="Play ${escapeHtml(v.title)}"
-        data-video-id="${escapeHtml(v.id)}"
-      >
-        <div class="video-thumb">
-          <img
-            src="${escapeHtml(primaryThumb(v, "card"))}"
-            alt="${escapeHtml(v.title)}"
-            data-thumb-id="${escapeHtml(v.id)}"
-            data-thumb-context="card"
-            data-fallback-step="0"
-            loading="lazy"
-            decoding="async"
-            referrerpolicy="no-referrer"
-          />
-          <div class="thumb-scrim"></div>
-          <div class="thumb-badges">
-            <span class="thumb-chip ${v.source === "youtube" ? "yt-chip" : "accent"}">${escapeHtml(v.source === "youtube" ? "YT LONG" : shortLabel)}</span>
-            <span class="thumb-chip">${escapeHtml(v.duration || (v.format === "reel" ? "9:16" : "FILM"))}</span>
+        <article class="video-card" tabindex="0" role="button" data-video-id="${escapeHtml(v.id)}" aria-label="Play ${escapeHtml(v.title)}">
+          <div class="video-thumb">
+            <img
+              src="${escapeHtml(src)}"
+              alt="${escapeHtml(v.title)}"
+              data-thumb-id="${escapeHtml(v.id)}"
+              data-thumb-step="0"
+              loading="${idx < 4 ? "eager" : "lazy"}"
+              decoding="async"
+              referrerpolicy="no-referrer"
+            />
+            ${v.duration ? `<span class="video-duration">${escapeHtml(v.duration)}</span>` : ""}
+            <span class="quiet-play" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="7 5 19 12 7 19 7 5"/></svg>
+            </span>
           </div>
-          <span class="thumb-play" aria-hidden="true">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
-          </span>
-        </div>
-
-        <div class="video-body">
-          <div class="video-meta-top">
-            <span class="video-cat-label">${escapeHtml(v.client)}</span>
-            <span>${escapeHtml(v.dateLabel)}</span>
+          <div class="video-caption">
+            <h3 class="video-title">${escapeHtml(v.title)}</h3>
+            <p class="video-meta">${escapeHtml(metaParts)}</p>
           </div>
-          <h3 class="video-title">${escapeHtml(v.title)}</h3>
-          <div class="video-foot">
-            <span class="video-location">${escapeHtml(v.location)}</span>
-            ${state.view === "list" ? `<span class="video-size">${escapeHtml(v.sizeLabel)}</span>` : ""}
-            <span class="video-watch-cue">Play ↗</span>
-          </div>
-        </div>
-      </article>`;
+        </article>`;
       })
       .join("");
   }
 
-  // ── Client Marquee & Production Kit ──────────────────────────
-  function renderMarquee() {
-    const html = window.CLIENTS.map(
-      (c) => `<span class="marquee-item">${escapeHtml(c)}</span>`
-    ).join("");
-    const a = document.getElementById("clientMarqueeA");
-    const b = document.getElementById("clientMarqueeB");
-    if (a) a.innerHTML = html;
-    if (b) b.innerHTML = html;
-  }
-
-  function renderGearKit() {
-    const grid = document.getElementById("gearGrid");
-    if (!grid || !window.GEAR_KIT) return;
-    grid.innerHTML = window.GEAR_KIT.map(
+  function renderGear() {
+    const el = document.getElementById("gearList");
+    if (!el || !window.GEAR_KIT) return;
+    el.innerHTML = window.GEAR_KIT.map(
       (g) => `
-      <div class="gear-item">
-        <span class="gear-role">${escapeHtml(g.role)}</span>
-        <span class="gear-name">${escapeHtml(g.name)}</span>
+      <div class="gear-row">
+        <small>${escapeHtml(g.role)}</small>
+        <strong>${escapeHtml(g.name)}</strong>
       </div>`
     ).join("");
   }
 
-  // ── Screening Room Modal ─────────────────────────────────────
+  function switchView(viewId, updateUrl = true) {
+    state.view = viewId === "home" || panelMap.has(viewId) ? viewId : "home";
+    renderFeed();
+    if (updateUrl) {
+      safeReplaceHash(state.view === "home" ? "#top" : `#category=${state.view}`);
+    }
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  // ── Distraction-Free Video Player Modal ──────────────────────
+  const modal = document.getElementById("videoModal");
+  const playerFrame = document.getElementById("playerFrame");
+  const playerPoster = document.getElementById("playerPoster");
+  const playerLoader = document.getElementById("playerLoader");
+  const playerLoaderText = document.getElementById("playerLoaderText");
+  const slowFallback = document.getElementById("playerSlowFallback");
+  const slowOpen = document.getElementById("playerSlowOpen");
+  const iframe = document.getElementById("modalIframe");
+
   function clearPlayerTimers() {
-    if (playerLoadTimer) {
-      clearTimeout(playerLoadTimer);
-      playerLoadTimer = null;
+    if (state.slowTimer) {
+      clearTimeout(state.slowTimer);
+      state.slowTimer = null;
     }
-  }
-
-  function resetPlayerOverlay() {
-    if (playerLoader) {
-      playerLoader.style.display = "none";
-      playerLoader.classList.remove("slow");
-    }
-    if (playerSlowFallback) {
-      playerSlowFallback.hidden = true;
-    }
-  }
-
-  function getModalFocusableElements() {
-    if (!modal) return [];
-    const selector =
-      'a[href], button:not([disabled]), iframe, input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-    return Array.from(modal.querySelectorAll(selector)).filter((el) => {
-      if (el.hidden || el.closest("[hidden]")) return false;
-      const style = window.getComputedStyle(el);
-      return style.display !== "none" && style.visibility !== "hidden";
-    });
-  }
-
-  function trapModalFocus(e) {
-    const focusables = getModalFocusableElements();
-    if (!focusables.length) return;
-    const first = focusables[0];
-    const last = focusables[focusables.length - 1];
-    if (e.shiftKey) {
-      if (document.activeElement === first || !modal.contains(document.activeElement)) {
-        e.preventDefault();
-        last.focus();
-      }
-    } else if (document.activeElement === last || !modal.contains(document.activeElement)) {
-      e.preventDefault();
-      first.focus();
-    }
-  }
-
-  function setPlayerAspect(mode) {
-    playerFrame?.classList.toggle("vertical", mode === "9:16");
-    document.querySelectorAll(".aspect-btn").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.aspect === mode);
-    });
   }
 
   function openModal(videoId) {
     const video = videoMap.get(videoId);
     if (!video || !modal) return;
 
-    const alreadyOpen = modal.classList.contains("open");
-    if (!alreadyOpen && document.activeElement instanceof HTMLElement) {
-      lastFocusedEl = document.activeElement;
+    if (!state.activeVideoId) {
+      state.lastFocused = document.activeElement;
     }
-
     state.activeVideoId = video.id;
-    playerLoadToken += 1;
-    const token = playerLoadToken;
     clearPlayerTimers();
-
-    const currentList = getFilteredVideos();
-    const listForNav = currentList.some((v) => v.id === video.id) ? currentList : videos;
-    const idx = listForNav.findIndex((v) => v.id === video.id);
-
-    document.getElementById("modalCategory").textContent = (
-      catMap[video.category]?.label || "Film"
-    ).toUpperCase();
-    document.getElementById("modalIndex").textContent = `${String(idx + 1).padStart(2, "0")} OF ${String(listForNav.length).padStart(2, "0")}`;
-    document.getElementById("modalTitle").textContent = video.title;
-    document.getElementById("modalDesc").textContent = video.summary;
-    document.getElementById("modalClient").textContent = video.client;
-    document.getElementById("modalLocation").textContent = video.location;
-    document.getElementById("modalDate").textContent = video.dateLabel;
-    document.getElementById("modalSize").textContent = video.duration
-      ? `${video.duration} · ${video.sizeLabel}`
-      : video.sizeLabel;
-    document.getElementById("modalFileName").textContent = `Source: ${video.fileName}`;
-    document.getElementById("modalTags").innerHTML = (video.tags || [])
-      .map((t) => `<span>${escapeHtml(t)}</span>`)
-      .join("");
+    const token = ++state.playerToken;
 
     const isYt = video.source === "youtube" && video.ytId;
     const externalUrl = isYt
       ? window.getYouTubeWatchUrl(video.ytId)
       : window.getDriveViewUrl(video.id);
-    const externalLabel = isYt ? "Watch on YouTube ↗" : "Open in Drive ↗";
 
-    const driveOpenBtn = document.getElementById("modalDriveOpen");
-    const downloadBtn = document.getElementById("modalDownload");
+    document.getElementById("modalTitle").textContent = video.title;
+    document.getElementById("modalMeta").textContent = [video.client, video.location, video.duration]
+      .filter(Boolean)
+      .join(" · ");
+    document.getElementById("modalOpenExternal").href = externalUrl;
+    document.getElementById("modalWaCta").href = waLink(
+      `Hi HR Productions, I just watched "${video.title}" on your portfolio and would love something similar!`
+    );
+    slowOpen.href = externalUrl;
+    slowOpen.textContent = isYt ? "Open on YouTube ↗" : "Open in Drive ↗";
 
-    if (driveOpenBtn) {
-      driveOpenBtn.href = externalUrl;
-      driveOpenBtn.textContent = externalLabel;
-    }
-    if (downloadBtn) {
-      if (isYt) {
-        downloadBtn.classList.add("hidden");
-      } else {
-        downloadBtn.href = window.getDriveDownloadUrl(video.id);
-        downloadBtn.classList.remove("hidden");
-      }
-    }
-    if (playerSlowOpen) {
-      playerSlowOpen.href = externalUrl;
-      playerSlowOpen.textContent = externalLabel;
-    }
+    // Match aspect ratio naturally — no confusing toggle clutter!
+    playerFrame.classList.toggle("vertical", video.format === "reel");
+    playerFrame.classList.remove("loaded");
 
-    setPlayerAspect(video.format === "reel" ? "9:16" : "16:9");
-
-    // Instant poster preview behind loading iframe
-    if (playerPoster) {
+    // Show crisp poster immediately while player buffers
+    const posterCandidates = getThumbCandidates(video, true);
+    if (posterCandidates.length) {
       playerPoster.dataset.thumbId = video.id;
-      playerPoster.dataset.thumbContext = "poster";
-      playerPoster.dataset.fallbackStep = "0";
-      delete playerPoster.dataset.thumbFailed;
+      playerPoster.dataset.thumbStep = "0";
       playerPoster.hidden = false;
-      playerPoster.style.display = "";
-      playerPoster.src = primaryThumb(video, "poster");
-    }
-
-    if (playerLoader) {
-      playerLoader.classList.remove("slow");
-      playerLoader.style.display = "flex";
-    }
-    if (playerLoaderText) {
-      playerLoaderText.textContent =
-        typeof navigator.onLine === "boolean" && !navigator.onLine
-          ? "You're offline — open directly below."
-          : "Loading video…";
-    }
-    if (playerSlowFallback) {
-      playerSlowFallback.hidden = true;
-    }
-
-    if (iframe) {
-      iframe.dataset.loadToken = String(token);
-      iframe.style.opacity = "0";
-      iframe.src = isYt
-        ? window.getYouTubeEmbedUrl(video.ytId)
-        : window.getDrivePreviewUrl(video.id);
-    }
-
-    const revealSlowFallback = () => {
-      if (token !== playerLoadToken || state.activeVideoId !== video.id) return;
-      playerLoader?.classList.add("slow");
-      if (playerSlowFallback) playerSlowFallback.hidden = false;
-    };
-
-    if (typeof navigator.onLine === "boolean" && !navigator.onLine) {
-      revealSlowFallback();
+      playerPoster.src = posterCandidates[0];
     } else {
-      playerLoadTimer = setTimeout(revealSlowFallback, PLAYER_SLOW_TIMEOUT_MS);
+      playerPoster.hidden = true;
     }
 
-    const related = videos
-      .filter((v) => v.id !== video.id && v.category === video.category)
-      .slice(0, 4);
-    const upNext =
-      related.length < 4
-        ? [
-            ...related,
-            ...videos
-              .filter(
-                (v) => v.id !== video.id && v.category !== video.category && v.featured
-              )
-              .slice(0, 4 - related.length),
-          ]
-        : related;
+    // Reset loader + slow fallback
+    slowFallback.hidden = true;
+    playerLoader.classList.remove("slow");
+    playerLoader.hidden = false;
+    playerLoaderText.textContent = navigator.onLine ? "Loading…" : "Offline — connect to play";
 
-    const relatedStrip = document.getElementById("relatedStrip");
-    if (relatedStrip) {
-      relatedStrip.innerHTML = upNext
-        .map((r) => {
-          const shortLabel = catMap[r.category]?.shortLabel || "Film";
-          return `
-      <button type="button" class="related-card" data-video-id="${escapeHtml(r.id)}">
-        <img
-          src="${escapeHtml(primaryThumb(r, "related"))}"
-          alt="${escapeHtml(r.title)}"
-          data-thumb-id="${escapeHtml(r.id)}"
-          data-thumb-context="related"
-          data-fallback-step="0"
-          loading="lazy"
-          decoding="async"
-          referrerpolicy="no-referrer"
-        />
-        <div class="related-card-info">
-          <strong>${escapeHtml(r.title)}</strong>
-          <span>${escapeHtml(shortLabel)}</span>
-        </div>
-      </button>`;
-        })
-        .join("");
+    iframe.removeAttribute("src");
+    iframe.src = isYt
+      ? window.getYouTubeEmbedUrl(video.ytId)
+      : window.getDrivePreviewUrl(video.id);
+
+    if (!navigator.onLine) {
+      playerLoader.classList.add("slow");
+      slowFallback.hidden = false;
+    } else {
+      state.slowTimer = setTimeout(() => {
+        if (state.playerToken !== token) return;
+        playerLoader.classList.add("slow");
+        playerLoaderText.textContent = "Still loading…";
+        slowFallback.hidden = false;
+      }, PLAYER_SLOW_MS);
     }
 
     modal.classList.add("open");
     modal.setAttribute("aria-hidden", "false");
-    document.body.classList.add("modal-open");
     modal.scrollTop = 0;
-
-    if (!alreadyOpen) {
-      document.getElementById("closeModalBtn")?.focus({ preventScroll: true });
-    }
+    document.body.classList.add("modal-open");
+    document.getElementById("closeModalBtn")?.focus({ preventScroll: true });
     safeReplaceHash(`#video=${video.id}`);
   }
 
   function closeModal() {
-    if (!modal) return;
-    playerLoadToken += 1;
+    if (!modal || !state.activeVideoId) return;
     clearPlayerTimers();
-    resetPlayerOverlay();
-
+    state.playerToken++;
     modal.classList.remove("open");
     modal.setAttribute("aria-hidden", "true");
     document.body.classList.remove("modal-open");
-
-    if (iframe) {
-      iframe.removeAttribute("src");
-      iframe.style.opacity = "0";
-      delete iframe.dataset.loadToken;
-    }
-    if (playerPoster) {
-      playerPoster.hidden = true;
-      playerPoster.removeAttribute("src");
-      delete playerPoster.dataset.thumbId;
-    }
-
+    iframe.removeAttribute("src");
+    playerFrame.classList.remove("loaded");
+    playerPoster.hidden = true;
+    slowFallback.hidden = true;
+    playerLoader.classList.remove("slow");
     state.activeVideoId = null;
-    if (location.hash.startsWith("#video=")) {
-      safeReplaceHash(
-        state.category !== "all" ? `#category=${state.category}` : "#archive"
-      );
+    safeReplaceHash(state.view === "home" ? "#top" : `#category=${state.view}`);
+    if (state.lastFocused && typeof state.lastFocused.focus === "function") {
+      state.lastFocused.focus({ preventScroll: true });
     }
-
-    if (lastFocusedEl && lastFocusedEl.isConnected) {
-      lastFocusedEl.focus({ preventScroll: true });
-    }
-    lastFocusedEl = null;
+    state.lastFocused = null;
   }
 
   function stepModal(delta) {
     if (!state.activeVideoId) return;
-    const currentList = getFilteredVideos();
-    const list = currentList.some((v) => v.id === state.activeVideoId)
-      ? currentList
-      : videos;
+    const pool = state.view === "home" ? videos : videosForPanel(state.view);
+    const list = pool.some((v) => v.id === state.activeVideoId) ? pool : videos;
     const idx = list.findIndex((v) => v.id === state.activeVideoId);
     openModal(list[(idx + delta + list.length) % list.length].id);
+  }
+
+  function trapFocus(e) {
+    if (e.key !== "Tab" || !state.activeVideoId) return;
+    const items = [...modal.querySelectorAll('a[href], button:not([disabled])')].filter(
+      (el) => !el.hidden && el.offsetParent !== null
+    );
+    if (!items.length) return;
+    const first = items[0];
+    const last = items[items.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
   }
 
   // ── Events ───────────────────────────────────────────────────
   function bindEvents() {
     document.addEventListener("click", (e) => {
-      const videoTrigger = e.target.closest("[data-video-id]");
-      if (videoTrigger) {
-        openModal(videoTrigger.dataset.videoId);
+      const panelBtn = e.target.closest("[data-open-panel]");
+      if (panelBtn) {
+        switchView(panelBtn.dataset.openPanel);
         return;
       }
 
-      const tab = e.target.closest("[data-category]");
-      if (tab) {
-        state.category = tab.dataset.category;
-        renderTabs();
-        renderVideos();
-        return;
-      }
-
-      const viewBtn = e.target.closest("[data-view]");
-      if (viewBtn) {
-        state.view = viewBtn.dataset.view;
-        document.querySelectorAll("[data-view]").forEach((b) =>
-          b.classList.toggle("active", b.dataset.view === state.view)
-        );
-        renderVideos();
-        return;
-      }
-
-      const aspectBtn = e.target.closest("[data-aspect]");
-      if (aspectBtn) {
-        setPlayerAspect(aspectBtn.dataset.aspect);
-        return;
-      }
-
-      const scopeChip = e.target.closest("[data-scope]");
-      if (scopeChip) {
-        state.activeScope = scopeChip.dataset.scope;
-        document.querySelectorAll(".scope-chip").forEach((c) =>
-          c.classList.toggle("active", c === scopeChip)
-        );
+      const card = e.target.closest("[data-video-id]");
+      if (card) {
+        openModal(card.dataset.videoId);
       }
     });
 
     document.addEventListener("keydown", (e) => {
       if (state.activeVideoId) {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          closeModal();
-          return;
-        }
-        if (e.key === "Tab") {
-          trapModalFocus(e);
-          return;
-        }
-        const tag = e.target?.tagName;
-        if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") {
-          if (e.key === "ArrowRight") stepModal(1);
-          if (e.key === "ArrowLeft") stepModal(-1);
-        }
+        if (e.key === "Escape") closeModal();
+        else if (e.key === "ArrowRight") stepModal(1);
+        else if (e.key === "ArrowLeft") stepModal(-1);
+        else trapFocus(e);
         return;
       }
-      // Restrict manual keyboard activation to non-native controls (e.g. <article>)
-      // so <button data-video-id> cards never double-open via keydown + native click.
       if (
         (e.key === "Enter" || e.key === " ") &&
         e.target.matches("[data-video-id]:not(button):not(a)")
@@ -888,43 +481,13 @@
       }
     });
 
-    const searchInput = document.getElementById("searchInput");
-    searchInput?.addEventListener("input", (e) => {
-      const value = e.target.value;
-      clearTimeout(searchTimer);
-      searchTimer = setTimeout(() => {
-        state.search = value;
-        renderVideos();
-      }, SEARCH_DEBOUNCE_MS);
+    document.getElementById("brandHomeLink")?.addEventListener("click", (e) => {
+      e.preventDefault();
+      switchView("home");
     });
-    searchInput?.addEventListener("search", (e) => {
-      clearTimeout(searchTimer);
-      state.search = e.target.value;
-      renderVideos();
-    });
-
-    document.getElementById("formatFilter")?.addEventListener("change", (e) => {
-      state.format = e.target.value;
-      renderVideos();
-    });
-    document.getElementById("sortSelect")?.addEventListener("change", (e) => {
-      state.sort = e.target.value;
-      renderVideos();
-    });
-    document.getElementById("resetFiltersBtn")?.addEventListener("click", () => {
-      clearTimeout(searchTimer);
-      state.category = "all";
-      state.format = "all";
-      state.search = "";
-      state.sort = "curated";
-      if (searchInput) searchInput.value = "";
-      const formatEl = document.getElementById("formatFilter");
-      const sortEl = document.getElementById("sortSelect");
-      if (formatEl) formatEl.value = "all";
-      if (sortEl) sortEl.value = "curated";
-      renderTabs();
-      renderVideos();
-    });
+    document.getElementById("backToPanelsBtn")?.addEventListener("click", () => switchView("home"));
+    document.getElementById("viewAllBtn")?.addEventListener("click", () => switchView("all"));
+    document.getElementById("showMoreBtn")?.addEventListener("click", () => switchView("all"));
 
     document.getElementById("closeModalBtn")?.addEventListener("click", closeModal);
     document.getElementById("prevVideoBtn")?.addEventListener("click", () => stepModal(-1));
@@ -934,82 +497,35 @@
     });
 
     iframe?.addEventListener("load", () => {
-      const src = iframe.getAttribute("src");
-      if (!src || src === "about:blank") return;
-      if (!state.activeVideoId) return;
-      if (iframe.dataset.loadToken !== String(playerLoadToken)) return;
+      if (!state.activeVideoId || !iframe.getAttribute("src")) return;
       clearPlayerTimers();
-      resetPlayerOverlay();
-      iframe.style.opacity = "1";
-      if (playerPoster) playerPoster.hidden = true;
+      playerFrame.classList.add("loaded");
+      playerLoader.hidden = true;
+      slowFallback.hidden = true;
+      playerPoster.hidden = true;
     });
 
-    document.getElementById("modalCopyLink")?.addEventListener("click", async () => {
-      const video = videoMap.get(state.activeVideoId);
-      if (!video) return;
-      const url =
-        video.source === "youtube" && video.ytId
-          ? window.getYouTubeWatchUrl(video.ytId)
-          : window.getDriveViewUrl(video.id);
-      const copied = await copyText(url);
-      if (copied) {
-        showToast(video.source === "youtube" ? "YouTube link copied" : "Drive link copied");
-      } else {
-        showToast("Use button above to open video");
-      }
-    });
-
-    document.getElementById("inquiryForm")?.addEventListener("submit", (e) => {
-      e.preventDefault();
-      const name = document.getElementById("inqName").value.trim() || "Client";
-      const brand = document.getElementById("inqCompany").value.trim() || "Project";
-      const notes =
-        document.getElementById("inqNotes").value.trim() ||
-        "Would love to discuss shoot details and availability.";
-      const text = encodeURIComponent(
-        `Hi ${cfg.brandName}, I'm ${name} (${brand}).\nProject: ${state.activeScope}\nDetails: ${notes}`
-      );
-      const waUrl = `https://wa.me/${cfg.whatsappNumber}?text=${text}`;
-      const win = window.open(waUrl, "_blank", "noopener,noreferrer");
-      const feedback = document.getElementById("inquiryFeedback");
-      if (win) {
-        if (feedback) {
-          feedback.textContent = "WhatsApp message ready for +91 99305 39516.";
-        }
-        showToast("Opening WhatsApp…");
-      } else {
-        if (feedback) {
-          feedback.textContent = "Popup blocked — tap the WhatsApp button above to open.";
-        }
-        showToast("Tap WhatsApp button above");
-      }
-    });
+    window.addEventListener("offline", updateOfflineState);
+    window.addEventListener("online", updateOfflineState);
   }
 
-  function checkDeepLink() {
+  function applyHash() {
     const hash = location.hash;
     if (hash.startsWith("#video=")) {
       const id = hash.slice(7);
       if (videoMap.has(id)) openModal(id);
     } else if (hash.startsWith("#category=")) {
       const cat = hash.slice(10);
-      if (cat === "youtube" || catMap[cat]) {
-        state.category = cat;
-        renderTabs();
-        renderVideos();
-      }
+      if (panelMap.has(cat)) switchView(cat, false);
     }
   }
 
-  // Attach capture-phase image handlers before rendering any <img> elements
+  // ── Boot ─────────────────────────────────────────────────────
   bindImageHandlers();
-  bindConnectivityListeners();
-  hydrateBrand();
-  renderHeroPicks();
-  renderTabs();
-  renderVideos();
-  renderMarquee();
-  renderGearKit();
+  renderPanels();
+  renderFeed();
+  renderGear();
   bindEvents();
-  checkDeepLink();
+  updateOfflineState();
+  applyHash();
 })();
